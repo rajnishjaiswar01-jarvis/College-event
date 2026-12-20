@@ -389,8 +389,13 @@
                     window.location.href = getRedirectTarget();
                 }, 500);
             } else {
-                // Wrong password
+                // Show actual error from server (e.g. 500 missing env var, 429 rate limit, 401 wrong password)
                 btn.classList.remove('loading');
+                const data = await res.json().catch(() => ({}));
+                const msg = res.status === 401
+                    ? 'Invalid password. Try again.'
+                    : (data.error || `Login failed (HTTP ${res.status}).`);
+                errorEl.innerHTML = '<i class="fas fa-exclamation-circle"></i> ' + msg;
                 errorEl.style.display = 'block';
                 document.getElementById('loginPassword').value = '';
                 document.getElementById('loginPassword').focus();
