@@ -1,0 +1,14 @@
+.env
+.git
+.vscode
+node_modules
+database.sqlite
+database.sqlite.backup
+server-sqlite-backup.js
+server.sqlite-backup.js
+migrate-backup.js
+setup-postgres.js
+test-supabase.js
+render.yaml
+render1.yml
+*.log

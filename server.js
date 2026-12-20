@@ -12,12 +12,11 @@ const QRCode = require('qrcode');
 const crypto = require('crypto');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Render proxy fix
+// Render & Vercel proxy fix
 app.set('trust proxy', 1);
 
 
@@ -43,21 +42,94 @@ app.use(cors({
 app.use(express.json({ limit: '10kb' }));
 
 // ==================== SESSION MIDDLEWARE ====================
+// Uses stateless HMAC-SHA256 signed HttpOnly cookies so admin sessions
+// persist reliably across Vercel serverless cold starts and instances.
 
-const isProduction = !!process.env.RENDER || process.env.NODE_ENV === 'production';
+const isProduction = !!process.env.VERCEL || !!process.env.RENDER || process.env.NODE_ENV === 'production';
+const SESSION_COOKIE_NAME = 'sid';
+const SESSION_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
 
-app.use(session({
-    secret: process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex'),
-    name: 'sid',              // Don't use default 'connect.sid' — reveals tech stack
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
+if (!process.env.SESSION_SECRET && isProduction) {
+    console.warn('⚠️ SESSION_SECRET is not set — set it in your hosting Environment Variables so admin sessions persist across restarts/serverless invocations.');
+}
+
+function parseCookies(cookieHeader) {
+    const cookies = {};
+    if (!cookieHeader) return cookies;
+    for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx === -1) continue;
+        const key = part.slice(0, idx).trim();
+        const value = part.slice(idx + 1).trim();
+        try {
+            cookies[key] = decodeURIComponent(value);
+        } catch {
+            cookies[key] = value;
+        }
+    }
+    return cookies;
+}
+
+function signSessionToken(payload) {
+    const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+    return `${data}.${sig}`;
+}
+
+function verifySessionToken(token) {
+    if (!token || typeof token !== 'string') return null;
+    const dotIdx = token.indexOf('.');
+    if (dotIdx === -1) return null;
+    const data = token.slice(0, dotIdx);
+    const sig = token.slice(dotIdx + 1);
+    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+        return null;
+    }
+    try {
+        const payload = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+        if (!payload || typeof payload.exp !== 'number' || Date.now() > payload.exp) {
+            return null;
+        }
+        return payload;
+    } catch {
+        return null;
+    }
+}
+
+function setSessionCookie(res, sessionData) {
+    const token = signSessionToken({
+        isAdmin: !!sessionData.isAdmin,
+        loginAt: sessionData.loginAt,
+        exp: Date.now() + SESSION_MAX_AGE_MS
+    });
+    res.cookie(SESSION_COOKIE_NAME, token, {
         httpOnly: true,       // Can't be accessed via JavaScript (prevents XSS cookie theft)
         secure: isProduction, // HTTPS only in production
         sameSite: 'strict',   // Prevents CSRF
-        maxAge: 2 * 60 * 60 * 1000  // 2 hours
-    }
-}));
+        path: '/',
+        maxAge: SESSION_MAX_AGE_MS
+    });
+}
+
+function clearSessionCookie(res) {
+    res.clearCookie(SESSION_COOKIE_NAME, {
+        httpOnly: true,
+        secure: isProduction,
+        sameSite: 'strict',
+        path: '/'
+    });
+}
+
+app.use((req, res, next) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const verified = verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+    req.session = verified ? { isAdmin: !!verified.isAdmin, loginAt: verified.loginAt } : {};
+    next();
+});
 
 // Global rate limiter: 100 requests per 15 min per IP
 const globalLimiter = rateLimit({
@@ -92,7 +164,12 @@ app.use((req, res, next) => {
     // Skip API routes
     if (req.path.startsWith('/api/')) return next();
 
-    const blocked = ['.env', '.git', 'server.js', 'package.json', 'package-lock.json', 'database.sqlite', 'node_modules'];
+    const blocked = [
+        '.env', '.git', 'server.js', 'server-sqlite-backup.js', 'server.sqlite-backup.js',
+        'supabase.js', 'migrate-backup.js', 'setup-postgres.js', 'test-supabase.js',
+        'package.json', 'package-lock.json', 'vercel.json', 'render.yaml', 'render1.yml',
+        'database.sqlite', 'database.sqlite.backup', 'node_modules'
+    ];
     const reqPath = req.path.toLowerCase().replace(/^\//, '');
     for (const b of blocked) {
         if (reqPath === b || reqPath.startsWith(b + '/') || reqPath.startsWith('.' + b)) {
@@ -487,19 +564,12 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
             return setTimeout(() => res.status(401).json({ error: 'Invalid password.' }), 500);
         }
 
-        // Regenerate session to prevent session fixation attacks
-        req.session.regenerate((err) => {
-            if (err) {
-                console.error('Session regeneration error:', err);
-                return res.status(500).json({ error: 'Server error.' });
-            }
+        // Issue signed HttpOnly session cookie (stateless — works on Vercel serverless)
+        req.session = { isAdmin: true, loginAt: Date.now() };
+        setSessionCookie(res, req.session);
 
-            req.session.isAdmin = true;
-            req.session.loginAt = Date.now();
-
-            console.log(`🔐 Admin logged in from ${req.ip}`);
-            res.json({ success: true, redirect: '/admin' });
-        });
+        console.log(`🔐 Admin logged in from ${req.ip}`);
+        res.json({ success: true, redirect: '/admin' });
     } catch (err) {
         console.error('Login error:', err);
         res.status(500).json({ error: 'Server error.' });
@@ -514,15 +584,11 @@ app.get('/api/admin/session', (req, res) => {
     res.status(401).json({ valid: false });
 });
 
-// --- ADMIN: Logout (destroy session + clear cookie) ---
+// --- ADMIN: Logout (clear signed session cookie) ---
 app.post('/api/admin/logout', (req, res) => {
-    req.session.destroy((err) => {
-        if (err) {
-            console.error('Logout error:', err);
-        }
-        res.clearCookie('sid');
-        res.json({ success: true });
-    });
+    clearSessionCookie(res);
+    req.session = {};
+    res.json({ success: true });
 });
 
 // --- ADMIN: Get registrations ---
@@ -589,9 +655,13 @@ app.post('/api/admin/approve/:id', requireSession, async (req, res) => {
         }
         try {
             // Build public QR image URL (Gmail blocks base64 data URLs)
-            const baseUrl = process.env.RENDER_EXTERNAL_URL
-                || process.env.BASE_URL
-                || `https://college-event-4hph.onrender.com`;
+            const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+            const host = req.headers['x-forwarded-host'] || req.get('host');
+            const baseUrl = process.env.BASE_URL
+                || process.env.RENDER_EXTERNAL_URL
+                || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : null)
+                || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null)
+                || (host ? `${protocol}://${host}` : `http://localhost:${PORT}`);
             const qrImageUrl = `${baseUrl}/api/qr/${checkinToken}`;
 
             const result = await sendEmail({
@@ -850,9 +920,18 @@ app.use('/api/*', (req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
 });
 
-// Root route - redirect to invitation page
+// Health check endpoint for Render
+app.get('/healthz', (req, res) => {
+    res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Root & invitation page — serve explicitly so Vercel serverless always finds it
 app.get('/', (req, res) => {
-    res.redirect('/invitation.html');
+    res.sendFile(path.join(__dirname, 'invitation.html'));
+});
+
+app.get('/invitation.html', (req, res) => {
+    res.sendFile(path.join(__dirname, 'invitation.html'));
 });
 
 // Serve static files (AFTER API routes and protected page routes)
@@ -875,23 +954,29 @@ function getLocalIP() {
     return 'localhost';
 }
 
-initDatabase().then(() => {
-    setupEmail();
-    app.listen(PORT, '0.0.0.0', () => {
-        const localIP = getLocalIP();
-        console.log(`\n🚀 Server running!`);
-        console.log(`📄 PC:     http://localhost:${PORT}/invitation.html`);
-        console.log(`📱 Mobile: http://${localIP}:${PORT}/invitation.html`);
-        console.log(`🔐 Admin:  http://localhost:${PORT}/admin`);
-        console.log(`🎫 Scanner: http://${localIP}:${PORT}/scanner`);
-        console.log(`🔑 Login:  http://localhost:${PORT}/login`);
-        console.log(`\n🛡️  Security: Helmet, Rate Limiting, bcrypt, express-session, HttpOnly Cookies — ACTIVE`);
-        console.log(`-------------------------------------------\n`);
+// Configure email immediately (required for Vercel serverless invocations)
+setupEmail();
+
+if (require.main === module) {
+    initDatabase().then(() => {
+        app.listen(PORT, '0.0.0.0', () => {
+            const localIP = getLocalIP();
+            console.log(`\n🚀 Server running!`);
+            console.log(`📄 PC:     http://localhost:${PORT}/invitation.html`);
+            console.log(`📱 Mobile: http://${localIP}:${PORT}/invitation.html`);
+            console.log(`🔐 Admin:  http://localhost:${PORT}/admin`);
+            console.log(`🎫 Scanner: http://${localIP}:${PORT}/scanner`);
+            console.log(`🔑 Login:  http://localhost:${PORT}/login`);
+            console.log(`\n🛡️  Security: Helmet, Rate Limiting, bcrypt, Signed HttpOnly Cookies — ACTIVE`);
+            console.log(`-------------------------------------------\n`);
+        });
+    }).catch(err => {
+        console.error('⚠️ Database init had issues, starting server anyway:', err.message);
+        app.listen(PORT, '0.0.0.0', () => {
+            console.log(`\n🚀 Server running on port ${PORT} (database may be unavailable)`);
+        });
     });
-}).catch(err => {
-    console.error('⚠️ Database init had issues, starting server anyway:', err.message);
-    setupEmail();
-    app.listen(PORT, '0.0.0.0', () => {
-        console.log(`\n🚀 Server running on port ${PORT} (database may be unavailable)`);
-    });
-});
+}
+
+// Export Express app for Vercel serverless functions
+module.exports = app;
